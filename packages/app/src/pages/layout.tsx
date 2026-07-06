@@ -1173,6 +1173,9 @@ export default function LegacyLayout(props: ParentProps) {
   async function navigateToProject(directory: string | undefined) {
     if (!directory) return
     const root = projectRoot(directory)
+    const requestedKey = pathKey(directory)
+    const rootKey = pathKey(root)
+    const requestedRoot = requestedKey === rootKey
     server.projects.touch(root)
     const project = layout.projects.list().find((item) => item.worktree === root)
     let dirs = project
@@ -1210,39 +1213,41 @@ export default function LegacyLayout(props: ParentProps) {
       return true
     }
 
-    const projectSession = store.lastProjectSession[root]
-    if (projectSession?.id) {
-      await refreshDirs(projectSession.directory)
-      const opened = await openSession(projectSession)
-      if (opened) return
-      clearLastProjectSession(root)
+    if (!requestedRoot) {
+      const projectSession = store.lastProjectSession[root]
+      if (projectSession?.id) {
+        await refreshDirs(projectSession.directory)
+        const opened = await openSession(projectSession)
+        if (opened) return
+        clearLastProjectSession(root)
+      }
+
+      const latest = latestRootSession(
+        dirs.map((item) => serverSync().child(item, { bootstrap: false })[0]),
+        Date.now(),
+      )
+      if (latest && (await openSession(latest))) {
+        return
+      }
+
+      const fetched = latestRootSession(
+        await Promise.all(
+          dirs.map(async (item) => ({
+            path: { directory: item },
+            session: await serverSDK()
+              .client.session.list({ directory: item })
+              .then((x) => x.data ?? [])
+              .catch(() => []),
+          })),
+        ),
+        Date.now(),
+      )
+      if (fetched && (await openSession(fetched))) {
+        return
+      }
     }
 
-    const latest = latestRootSession(
-      dirs.map((item) => serverSync().child(item, { bootstrap: false })[0]),
-      Date.now(),
-    )
-    if (latest && (await openSession(latest))) {
-      return
-    }
-
-    const fetched = latestRootSession(
-      await Promise.all(
-        dirs.map(async (item) => ({
-          path: { directory: item },
-          session: await serverSDK()
-            .client.session.list({ directory: item })
-            .then((x) => x.data ?? [])
-            .catch(() => []),
-        })),
-      ),
-      Date.now(),
-    )
-    if (fetched && (await openSession(fetched))) {
-      return
-    }
-
-    navigateWithSidebarReset(`/${base64Encode(root)}/session`)
+    navigateWithSidebarReset(`/${base64Encode(requestedRoot ? root : directory)}/session`)
   }
 
   function navigateToSession(session: Session | undefined) {
