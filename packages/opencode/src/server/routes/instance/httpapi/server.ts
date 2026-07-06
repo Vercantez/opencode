@@ -1,6 +1,13 @@
 import { Config as EffectConfig, Context, Effect, Layer } from "effect"
 import { HttpApiBuilder, OpenApi } from "effect/unstable/httpapi"
-import { HttpClient, HttpMiddleware, HttpRouter, HttpServer, HttpServerResponse } from "effect/unstable/http"
+import {
+  HttpClient,
+  HttpMiddleware,
+  HttpRouter,
+  HttpServer,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/unstable/http"
 import * as Socket from "effect/unstable/socket/Socket"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import * as Observability from "@opencode-ai/core/observability"
@@ -191,6 +198,104 @@ const docRoute = HttpRouter.use((router) => router.add("GET", "/doc", () => Effe
   Layer.provide(authOnlyRouterLayer),
 )
 
+const MAX_DICTATION_AUDIO_BYTES = 25 * 1024 * 1024
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function jsonError(message: string, status: number) {
+  return HttpServerResponse.jsonUnsafe({ success: false, error: message }, { status })
+}
+
+function audioExtension(mime: string) {
+  if (mime.includes("mp4") || mime.includes("m4a")) return "m4a"
+  if (mime.includes("mpeg") || mime.includes("mp3")) return "mp3"
+  if (mime.includes("ogg")) return "ogg"
+  if (mime.includes("wav")) return "wav"
+  return "webm"
+}
+
+function transcriptionUrl() {
+  const configuredUrl = process.env.OPENAI_TRANSCRIPTION_URL
+  if (configuredUrl) return new URL(configuredUrl)
+
+  const baseUrl = new URL(process.env.OPENAI_TRANSCRIPTION_BASE_URL ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1")
+  const path = baseUrl.pathname.replace(/\/$/, "")
+  baseUrl.pathname = `${path}${path.endsWith("/v1") ? "" : "/v1"}/audio/transcriptions`
+  return baseUrl
+}
+
+function parseAudioPayload(input: unknown) {
+  if (!isRecord(input) || typeof input.audio !== "string") return
+  const dataUrl = /^data:([^;,]+)?(?:;[^,]*)?;base64,(.*)$/s.exec(input.audio)
+  const mime = typeof input.mime === "string" ? input.mime : (dataUrl?.[1] ?? "audio/webm")
+  const base64 = (dataUrl?.[2] ?? input.audio).replace(/\s/g, "")
+  if (!base64) return
+  const bytes = Buffer.from(base64, "base64")
+  return { bytes, mime }
+}
+
+function transcribeDictation(request: HttpServerRequest.HttpServerRequest) {
+  return Effect.gen(function* () {
+    const apiKey = process.env.OPENAI_TRANSCRIPTION_API_KEY ?? process.env.OPENAI_API_KEY ?? ""
+    let url: URL
+    try {
+      url = transcriptionUrl()
+    } catch {
+      return jsonError("Invalid OpenAI transcription URL configuration", 500)
+    }
+    if (!apiKey && url.hostname === "api.openai.com") {
+      return jsonError("OPENAI_API_KEY is not set for the opencode server", 500)
+    }
+
+    const raw = yield* request.text.pipe(Effect.catch(() => Effect.succeed("")))
+    let json: unknown
+    try {
+      json = JSON.parse(raw)
+    } catch {
+      return jsonError("Invalid JSON body", 400)
+    }
+
+    const audio = parseAudioPayload(json)
+    if (!audio || audio.bytes.length === 0) return jsonError("Missing audio payload", 400)
+    if (audio.bytes.length > MAX_DICTATION_AUDIO_BYTES) return jsonError("Audio payload is too large", 413)
+
+    return yield* Effect.promise(async () => {
+      try {
+        const file = new Blob([audio.bytes], { type: audio.mime })
+        const form = new FormData()
+        form.append("file", file, `dictation.${audioExtension(audio.mime)}`)
+        form.append("model", process.env.OPENAI_TRANSCRIPTION_MODEL ?? "gpt-4o-transcribe")
+        form.append("response_format", "json")
+
+        const headers: Record<string, string> = {}
+        if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+
+        const response = await fetch(url, {
+          method: "POST",
+          headers,
+          body: form,
+        })
+        const text = await response.text()
+        if (!response.ok) {
+          return jsonError(`OpenAI transcription failed (${response.status}): ${text.slice(0, 500)}`, 502)
+        }
+
+        const body = JSON.parse(text) as unknown
+        if (!isRecord(body) || typeof body.text !== "string") return jsonError("OpenAI returned no transcript", 502)
+        return HttpServerResponse.jsonUnsafe({ text: body.text })
+      } catch (error) {
+        return jsonError(error instanceof Error ? error.message : String(error), 500)
+      }
+    })
+  })
+}
+
+const voiceDictationRoute = HttpRouter.use((router) =>
+  router.add("POST", "/experimental/voice/transcribe", transcribeDictation),
+).pipe(Layer.provide(authOnlyRouterLayer))
+
 const uiRoute = HttpRouter.use((router) =>
   Effect.gen(function* () {
     const fs = yield* FSUtil.Service
@@ -280,6 +385,7 @@ export function createRoutes(
     instanceRoutes,
     serverRoutes,
     docRoute,
+    voiceDictationRoute,
     uiRoute,
   ).pipe(
     Layer.provide([

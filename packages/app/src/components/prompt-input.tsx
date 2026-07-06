@@ -27,6 +27,7 @@ import {
   FileAttachmentPart,
 } from "@/context/prompt"
 import { useLayout } from "@/context/layout"
+import { useServer } from "@/context/server"
 import { useSDK } from "@/context/sdk"
 import { useSync } from "@/context/sync"
 import { useComments } from "@/context/comments"
@@ -71,6 +72,7 @@ import { PromptDragOverlay } from "./prompt-input/drag-overlay"
 import { promptPlaceholder } from "./prompt-input/placeholder"
 import { createPromptInputTransientState } from "./prompt-input/transient-state"
 import { showToast } from "@/utils/toast"
+import { authTokenFromCredentials } from "@/utils/server"
 import { ImagePreview } from "@opencode-ai/ui/image-preview"
 import type { ReferenceInfo } from "@opencode-ai/sdk/v2/client"
 
@@ -214,6 +216,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   const permission = usePermission()
   const language = useLanguage()
   const platform = usePlatform()
+  const server = useServer()
   const tabs = () => props.controls.session.tabs
   let editorRef!: HTMLDivElement
   let fileInputRef: HTMLInputElement | undefined
@@ -358,6 +361,12 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   const buttons = createMemo(() => motion(buttonsSpring()))
   const shell = createMemo(() => motion(1 - buttonsSpring()))
   const control = createMemo(() => ({ height: "28px", ...buttons() }))
+  const [dictationRecording, setDictationRecording] = createSignal(false)
+  const [dictationBusy, setDictationBusy] = createSignal(false)
+  let dictationRecorder: MediaRecorder | undefined
+  let dictationStream: MediaStream | undefined
+  let dictationChunks: Blob[] = []
+  let dictationDiscard = false
 
   const commentCount = createMemo(() => {
     if (store.mode === "shell") return 0
@@ -1208,6 +1217,156 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     })
   }
 
+  const dictationSupported = () =>
+    typeof navigator !== "undefined" &&
+    !!navigator.mediaDevices?.getUserMedia &&
+    typeof window !== "undefined" &&
+    "MediaRecorder" in window
+
+  const preferredDictationMime = () => {
+    if (typeof MediaRecorder === "undefined") return undefined
+    for (const mime of ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"]) {
+      if (MediaRecorder.isTypeSupported(mime)) return mime
+    }
+    return undefined
+  }
+
+  const dictationEndpoint = () => new URL("/experimental/voice/transcribe", server.current?.http.url ?? location.origin)
+
+  const dictationHeaders = () => {
+    const headers: Record<string, string> = { "content-type": "application/json" }
+    const http = server.current?.http
+    if (http?.password) {
+      headers.Authorization = `Basic ${authTokenFromCredentials({ username: http.username, password: http.password })}`
+    }
+    return headers
+  }
+
+  const blobToDataURL = (blob: Blob) =>
+    new Promise<string>((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () =>
+        typeof reader.result === "string" ? resolve(reader.result) : reject(new Error("No audio data"))
+      reader.onerror = () => reject(reader.error ?? new Error("Failed to read audio data"))
+      reader.readAsDataURL(blob)
+    })
+
+  const cleanupDictationStream = () => {
+    dictationStream?.getTracks().forEach((track) => track.stop())
+    dictationStream = undefined
+  }
+
+  const insertDictationText = (text: string) => {
+    if (!text.trim()) return
+    requestAnimationFrame(() => {
+      const cursor = savedCursor ?? prompt.cursor() ?? promptLength(prompt.current())
+      editorRef.focus()
+      setCursorPosition(editorRef, Math.min(cursor, promptLength(prompt.current())))
+      addPart({ type: "text", content: text.trim(), start: 0, end: 0 })
+      savedCursor = null
+    })
+  }
+
+  const submitDictation = async (blob: Blob) => {
+    if (blob.size === 0) {
+      showToast({ variant: "error", title: "Dictation failed", description: "No audio was recorded." })
+      return
+    }
+
+    setDictationBusy(true)
+    try {
+      const audio = await blobToDataURL(blob)
+      const response = await fetch(dictationEndpoint(), {
+        method: "POST",
+        headers: dictationHeaders(),
+        body: JSON.stringify({ audio, mime: blob.type || "audio/webm" }),
+      })
+      const result = (await response.json().catch(() => undefined)) as { text?: string; error?: string } | undefined
+      if (!response.ok) throw new Error(result?.error ?? `Transcription failed with HTTP ${response.status}`)
+      if (!result?.text) throw new Error("Transcription returned no transcript")
+      insertDictationText(result.text)
+    } catch (error) {
+      showToast({
+        variant: "error",
+        title: "Dictation failed",
+        description: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      setDictationBusy(false)
+    }
+  }
+
+  const startDictation = async () => {
+    if (dictationBusy()) return
+    if (!dictationSupported()) {
+      showToast({
+        variant: "error",
+        title: "Dictation unavailable",
+        description: "This browser does not support microphone recording.",
+      })
+      return
+    }
+
+    try {
+      savedCursor = currentCursor() ?? savedCursor
+      dictationDiscard = false
+      dictationChunks = []
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const mimeType = preferredDictationMime()
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined)
+      dictationStream = stream
+      dictationRecorder = recorder
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) dictationChunks.push(event.data)
+      }
+      recorder.onstop = () => {
+        const chunks = dictationChunks
+        const discard = dictationDiscard
+        dictationChunks = []
+        dictationRecorder = undefined
+        cleanupDictationStream()
+        setDictationRecording(false)
+        if (!discard) void submitDictation(new Blob(chunks, { type: recorder.mimeType || mimeType || "audio/webm" }))
+      }
+      recorder.onerror = () => {
+        dictationDiscard = true
+        setDictationRecording(false)
+        cleanupDictationStream()
+        showToast({ variant: "error", title: "Dictation failed", description: "The browser stopped recording audio." })
+      }
+      recorder.start()
+      setDictationRecording(true)
+    } catch (error) {
+      cleanupDictationStream()
+      setDictationRecording(false)
+      showToast({
+        variant: "error",
+        title: "Dictation failed",
+        description: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  const stopDictation = () => {
+    const recorder = dictationRecorder
+    if (!recorder || recorder.state === "inactive") return
+    recorder.stop()
+  }
+
+  const toggleDictation = () => {
+    if (dictationRecording()) {
+      stopDictation()
+      return
+    }
+    void startDictation()
+  }
+
+  onCleanup(() => {
+    dictationDiscard = true
+    if (dictationRecorder && dictationRecorder.state !== "inactive") dictationRecorder.stop()
+    cleanupDictationStream()
+  })
+
   const addToHistory = (prompt: Prompt, mode: "normal" | "shell") => {
     history.add(prompt, mode, mode === "shell" ? [] : historyComments())
   }
@@ -1737,6 +1896,36 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
                       </MenuV2.Portal>
                     </MenuV2>
                   </TooltipV2>
+                  <TooltipV2
+                    placement="top"
+                    value={
+                      dictationRecording()
+                        ? "Stop dictation"
+                        : dictationBusy()
+                          ? "Transcribing..."
+                          : "Dictate with voice"
+                    }
+                  >
+                    <IconButton
+                      data-action="prompt-dictate"
+                      type="button"
+                      icon={dictationRecording() ? "stop" : "microphone"}
+                      variant="ghost"
+                      class="size-7 rounded-md p-[6px] text-v2-icon-icon-muted"
+                      classList={{ "text-red-500": dictationRecording() }}
+                      style={buttons()}
+                      onClick={toggleDictation}
+                      disabled={(store.mode !== "normal" && !dictationRecording()) || dictationBusy()}
+                      tabIndex={store.mode === "normal" || dictationRecording() ? undefined : -1}
+                      aria-label={
+                        dictationRecording()
+                          ? "Stop dictation"
+                          : dictationBusy()
+                            ? "Transcribing dictation"
+                            : "Dictate with voice"
+                      }
+                    />
+                  </TooltipV2>
                   <Show when={showAgentControl()}>
                     <ComposerAgentControl state={agentControlState()} />
                   </Show>
@@ -1867,7 +2056,11 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
               onMouseDown={(e) => {
                 const target = e.target
                 if (!(target instanceof HTMLElement)) return
-                if (target.closest('[data-action="prompt-attach"], [data-action="prompt-submit"]')) {
+                if (
+                  target.closest(
+                    '[data-action="prompt-attach"], [data-action="prompt-dictate"], [data-action="prompt-submit"]',
+                  )
+                ) {
                   return
                 }
                 editorRef?.focus()
@@ -1983,6 +2176,37 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
                       <Icon name="plus" class="size-4.5" />
                     </Button>
                   </TooltipKeybind>
+                  <Tooltip
+                    placement="top"
+                    value={
+                      dictationRecording()
+                        ? "Stop dictation"
+                        : dictationBusy()
+                          ? "Transcribing..."
+                          : "Dictate with voice"
+                    }
+                  >
+                    <Button
+                      data-action="prompt-dictate"
+                      type="button"
+                      variant="ghost"
+                      class="size-8 p-0"
+                      classList={{ "text-red-500": dictationRecording() }}
+                      style={buttons()}
+                      onClick={toggleDictation}
+                      disabled={(store.mode !== "normal" && !dictationRecording()) || dictationBusy()}
+                      tabIndex={store.mode === "normal" || dictationRecording() ? undefined : -1}
+                      aria-label={
+                        dictationRecording()
+                          ? "Stop dictation"
+                          : dictationBusy()
+                            ? "Transcribing dictation"
+                            : "Dictate with voice"
+                      }
+                    >
+                      <Icon name={dictationRecording() ? "stop" : "microphone"} class="size-4.5" />
+                    </Button>
+                  </Tooltip>
                 </div>
               </div>
             </div>
